@@ -1,22 +1,69 @@
 #pragma once
 #ifndef NLQUEUE_MPMC_HPP
 #define NLQUEUE_MPMC_HPP
-#include "utils.hpp"
 #include <type_traits>
 #include <optional>
 #include <vector>
 #include <span>
+#include <atomic>
+
+#if defined(__x86_64__) || defined(__i386__)
+#include <immintrin.h>
+#endif
+
+/**
+ * @brief Brief CPU relaxation hint used by VyukovMpmc's spin loops.
+ *
+ * `_mm_pause()` on x86, `yield` on ARM, `std::this_thread::yield()`
+ * elsewhere.
+ */
+inline void cpuRelax() {
+#if defined(__x86_64__) || defined(__i386__)
+    _mm_pause();
+#elif defined(__aarch64__) || defined(__arm__)
+    asm volatile("yield" ::: "memory");
+#else
+    std::this_thread::yield();
+#endif
+}
 
 namespace nlqueue {
 
-// this mpmc is implete according to Vyukov, and the core operator is try_emplace and try_pop,
-// which insert a element in the back and delete a element on the head.
-// using the slot index, the head pos to query the whether slot is empty or the tail pos to query
-// the whether slot has value is a feature that I can not reach when impleting this mpmc by myself.
-//
-// the bulk condition may not work if there has exception throw in the push
-template <typename T, size_t N, Strategy S = Strategy::Spin> class VyukovMpmc {
-    static_assert(N != 0 && isNValid(N), "the N must be pow of 2");
+/**
+ * @brief Bounded MPMC queue using Vyukov's slot-counter design.
+ *
+ * Multi-producer, multi-consumer, lock-free, fixed capacity `N`. Each Cell
+ * carries a generation counter (`slot`) that tells producer and consumer
+ * whether the cell is free, occupied, or already claimed by another thread.
+ * Producers and consumers each claim a position with a single CAS on
+ * `tail_` / `head_`, then write or read the cell independently.
+ *
+ * Constraints:
+ *   - `N` must be a power of two.
+ *   - `T` must be nothrow move constructible AND nothrow move assignable
+ *     (static_assert). Both the single-pop path (`T data = std::move(...)`)
+ *     and the bulk paths (`cell.data = std::move(...)`) rely on this.
+ *   - Bounded: full pushes return false; caller must retry or back off.
+ *
+ * Element lifetime: each Cell holds a `std::optional<T>`. The destructor
+ * calls `delete[] cells_`, which runs `~optional<T>` and therefore `~T` on
+ * any still-engaged cell. Remaining elements are destroyed; drain the
+ * queue first if you want the destruction to happen at a specific point.
+ *
+ * Bulk exception safety: `try_push_bulk` claims positions first, then
+ * fills cells. If a `T` constructor could throw mid-batch, the queue may
+ * be left inconsistent. The nothrow requirements above make that path
+ * unreachable.
+ *
+ * Snapshot APIs: `isEmpty()` / `isFull()` / `size()` read `head_` and
+ * `tail_` directly. The result is immediately stale under concurrency.
+ * Do not use them for correctness decisions.
+ *
+ * @tparam T Element type.
+ * @tparam N Capacity, power of two, non-zero.
+ */
+template <typename T, size_t N> class VyukovMpmc {
+    static_assert(N != 0 && (N & (N - 1)) == 0, "the N must be pow of 2");
     static_assert(std::is_nothrow_move_constructible_v<T> && std::is_nothrow_move_assignable_v<T>,
                   "the mpmc element type must be movable");
     struct Cell {
@@ -25,29 +72,40 @@ template <typename T, size_t N, Strategy S = Strategy::Spin> class VyukovMpmc {
     };
 
   public:
-    VyukovMpmc() : strategy_{pop_notifier_, push_notifier_, head_, tail_, is_close_} {
+    /// Allocates `N` Cells and initializes `cells_[i].slot = i`.
+    VyukovMpmc() {
         cells_ = new Cell[N];
         for (int i = 0; i < N; ++i) {
             cells_[i].slot.store(i, std::memory_order_relaxed);
             cells_[i].data = std::nullopt;
         }
     }
-    ~VyukovMpmc() {
-        close();
-        delete[] cells_;
-    }
 
-    VyukovMpmc(const VyukovMpmc &) = delete;
-    auto operator=(const VyukovMpmc &) -> VyukovMpmc & = delete;
-    VyukovMpmc(VyukovMpmc &&) = delete;
-    auto operator=(VyukovMpmc &&) -> VyukovMpmc & = delete;
+    /// Frees the cell array. `delete[]` runs `~optional<T>` on every Cell,
+    /// so any still-engaged element is destroyed here.
+    ~VyukovMpmc() { delete[] cells_; }
 
-    template <typename... Args> auto try_emplace(Args &&...data) -> bool {
+    VyukovMpmc(const VyukovMpmc&) = delete;
+    auto operator=(const VyukovMpmc&) -> VyukovMpmc& = delete;
+    VyukovMpmc(VyukovMpmc&&) = delete;
+    auto operator=(VyukovMpmc&&) -> VyukovMpmc& = delete;
+
+    /**
+     * @brief Construct an element. Safe to call from any number of producer
+     *        threads.
+     *
+     * @return true on success; false if the queue is full.
+     * @note If `T` is nothrow-constructible from `Args...`, the construction
+     *       path is branch-free. Otherwise the construction is wrapped in
+     *       `try/catch`; on exception, `cell.data` is reset and `slot` is
+     *       advanced to `pos + 1` before rethrowing.
+     */
+    template <typename... Args> auto try_emplace(Args&&... data) -> bool {
         size_t pos = tail_.load(std::memory_order_relaxed);
         while (true) {
-            Cell &cell = cells_[pos & (N - 1)];
+            Cell& cell = cells_[pos & (N - 1)];
             size_t slot = cell.slot.load(std::memory_order_acquire);
-            intptr_t dif = (intptr_t)slot - (intptr_t)pos;
+            intptr_t dif = static_cast<intptr_t>(slot) - static_cast<intptr_t>(pos);
             if (dif == 0) {
                 if (tail_.compare_exchange_weak(pos, pos + 1, std::memory_order_relaxed)) {
                     if constexpr (std::is_nothrow_constructible_v<T, Args...>) {
@@ -58,14 +116,10 @@ template <typename T, size_t N, Strategy S = Strategy::Spin> class VyukovMpmc {
                         } catch (...) {
                             cell.data.reset();
                             cell.slot.store(pos + 1, std::memory_order_release);
-                            strategy_.template notify<true>();
                             throw;
                         }
                     }
                     cell.slot.store(pos + 1, std::memory_order_release);
-                    if constexpr (S == Strategy::Wait) {
-                        strategy_.template notify<true>();
-                    }
                     return true;
                 }
                 cpuRelax();
@@ -76,23 +130,35 @@ template <typename T, size_t N, Strategy S = Strategy::Spin> class VyukovMpmc {
             pos = tail_.load(std::memory_order_relaxed);
         }
     }
+
+    /// @brief Move-push convenience wrapper around `try_emplace`
+    auto try_push(T&& data) -> bool { return try_emplace(std::move(data)); }
+
+    /// @brief Copy-push convenience wrapper around `try_emplace`.
+    auto try_push(const T& data) -> bool { return try_emplace(data); }
+
+    /**
+     * @brief Pop one element. Safe to call from any number of consumer
+     *        threads.
+     *
+     * @return The element on success; `std::nullopt` if the queue is empty.
+     * @note The returned `optional` owns the element.
+     */
     auto try_pop() -> std::optional<T> {
         size_t pos = head_.load(std::memory_order_relaxed);
         while (true) {
-            Cell &cell = cells_[pos & (N - 1)];
+            Cell& cell = cells_[pos & (N - 1)];
             size_t slot = cell.slot.load(std::memory_order_acquire);
-            intptr_t dif = (intptr_t)slot - (intptr_t)(pos + 1);
+            intptr_t dif = static_cast<intptr_t>(slot) - static_cast<intptr_t>(pos + 1);
             if (dif == 0) {
                 if (head_.compare_exchange_weak(pos, pos + 1, std::memory_order_relaxed)) {
                     if (!cell.data) {
                         cell.slot.store(pos + N, std::memory_order_release);
-                        strategy_.template notify<false>();
                         continue;
                     }
                     T data = std::move(*cell.data);
                     cell.data.reset();
                     cell.slot.store(pos + N, std::memory_order_release);
-                    strategy_.template notify<false>();
                     return data;
                 }
                 cpuRelax();
@@ -103,8 +169,20 @@ template <typename T, size_t N, Strategy S = Strategy::Spin> class VyukovMpmc {
             pos = head_.load(std::memory_order_relaxed);
         }
     }
-    // thie just support the movable data arguments
-    // unwork condition: has exception on push(may be would trigger)
+
+    /**
+     * @brief Push `data.size()` elements in one batch.
+     *
+     * Claims `data.size()` consecutive positions with a single CAS on
+     * `tail_`, then writes each cell. `slot` is advanced per cell, so the
+     * consumer side remains consistent.
+     *
+     * @return false if `data.size() == 0`, `data.size() >= N`, or the
+     *         claim fails (queue full).
+     * @note Exception safety relies on the class-level nothrow
+     *       requirements. Do not use with a `T` whose construction can
+     *       throw.
+     */
     auto try_push_bulk(std::span<T> data) -> bool {
         const size_t len = data.size();
         if (len >= N || len == 0) {
@@ -114,9 +192,9 @@ template <typename T, size_t N, Strategy S = Strategy::Spin> class VyukovMpmc {
         while (true) {
             bool ready = true;
             for (size_t i = 0; i < len; ++i) {
-                Cell &cell = cells_[(pos + i) & (N - 1)];
-                intptr_t dif =
-                    (intptr_t)(cell.slot.load(std::memory_order_acquire)) - (intptr_t)(pos + i);
+                Cell& cell = cells_[(pos + i) & (N - 1)];
+                intptr_t dif = static_cast<intptr_t>(cell.slot.load(std::memory_order_acquire)) -
+                               static_cast<intptr_t>(pos + i);
                 if (dif < 0) {
                     return false;
                 } else if (dif > 0) {
@@ -128,15 +206,24 @@ template <typename T, size_t N, Strategy S = Strategy::Spin> class VyukovMpmc {
             }
             if (ready && tail_.compare_exchange_strong(pos, pos + len, std::memory_order_relaxed)) {
                 for (size_t i = 0; i < len; ++i) {
-                    Cell &cell = cells_[(pos + i) & (N - 1)];
+                    Cell& cell = cells_[(pos + i) & (N - 1)];
                     cell.data = std::move(data[i]);
                     cell.slot.store(pos + i + 1, std::memory_order_release);
                 }
-                strategy_.template notify<true>();
                 return true;
             }
         }
     }
+
+    /**
+     * @brief Pop up to `len` elements in one batch.
+     *
+     * Claims `len` consecutive positions with a single CAS on `head_`,
+     * then reads each cell.
+     *
+     * @return A freshly allocated `std::vector<T>`. Empty if `len == 0`,
+     *         `len >= N`, or the claim fails (queue empty).
+     */
     auto try_pop_bulk(size_t len) -> std::vector<T> {
         if (len >= N || len == 0) {
             return {};
@@ -147,9 +234,9 @@ template <typename T, size_t N, Strategy S = Strategy::Spin> class VyukovMpmc {
         while (true) {
             bool ready = true;
             for (size_t i = 0; i < len; ++i) {
-                Cell &cell = cells_[(pos + i) & (N - 1)];
-                intptr_t dif =
-                    (intptr_t)(cell.slot.load(std::memory_order_acquire)) - (intptr_t)(pos + 1 + i);
+                Cell& cell = cells_[(pos + i) & (N - 1)];
+                intptr_t dif = static_cast<intptr_t>(cell.slot.load(std::memory_order_acquire)) -
+                               static_cast<intptr_t>(pos + 1 + i);
                 if (dif < 0) {
                     return {};
                 } else if (dif > 0) {
@@ -162,7 +249,7 @@ template <typename T, size_t N, Strategy S = Strategy::Spin> class VyukovMpmc {
 
             if (ready && head_.compare_exchange_strong(pos, pos + len, std::memory_order_relaxed)) {
                 for (size_t i = 0; i < len; ++i) {
-                    Cell &cell = cells_[(pos + i) & (N - 1)];
+                    Cell& cell = cells_[(pos + i) & (N - 1)];
                     if (!cell.data) [[unlikely]] {
                         cell.slot.store(pos + i + N, std::memory_order_release);
                         continue;
@@ -171,12 +258,21 @@ template <typename T, size_t N, Strategy S = Strategy::Spin> class VyukovMpmc {
                     cell.data.reset();
                     cell.slot.store(pos + i + N, std::memory_order_release);
                 }
-                strategy_.template notify<false>();
                 return bulk;
             }
             continue;
         }
     }
+
+    /**
+     * @brief Pop every element that is currently readable.
+     *
+     * Scans forward from the current head until it finds a cell that is
+     * not yet readable, then claims the whole prefix with one CAS.
+     *
+     * @return A `std::vector<T>` of the drained elements, or an empty
+     *         vector if nothing is readable.
+     */
     auto try_pop_till_empty() -> std::vector<T> {
         std::vector<T> res{};
         while (true) {
@@ -184,9 +280,9 @@ template <typename T, size_t N, Strategy S = Strategy::Spin> class VyukovMpmc {
             size_t len{0};
             bool continue_flags = false;
             while (len <= N) {
-                const intptr_t dif =
-                    (intptr_t)(cells_[(pos + len) & (N - 1)].slot.load(std::memory_order_acquire)) -
-                    (intptr_t)(pos + len + 1);
+                const intptr_t dif = static_cast<intptr_t>(cells_[(pos + len) & (N - 1)].slot.load(
+                                         std::memory_order_acquire)) -
+                                     static_cast<intptr_t>(pos + len + 1);
                 if (dif == 0) {
                     len++;
                 } else if (dif < 0) {
@@ -207,168 +303,36 @@ template <typename T, size_t N, Strategy S = Strategy::Spin> class VyukovMpmc {
             }
             if (head_.compare_exchange_strong(pos, pos + len, std::memory_order_relaxed)) {
                 for (size_t i = 0; i < len; ++i) {
-                    Cell &cell = cells_[(pos + i) & (N - 1)];
+                    Cell& cell = cells_[(pos + i) & (N - 1)];
                     if (!cell.data) [[unlikely]] {
                         cell.slot.store(pos + i + N, std::memory_order_release);
-                        strategy_.template notify<false>();
                         continue;
                     }
                     res.emplace_back(std::move(cell.data.value()));
                     cell.data.reset();
                     cell.slot.store(pos + i + N, std::memory_order_release);
                 }
-                strategy_.template notify<false>();
                 return res;
             }
         }
     }
 
-    template <typename... Args> auto emplace(Args &&...data) -> bool {
-        size_t spin = 0;
-        while (!try_emplace(std::forward<Args>(data)...)) {
-            if (strategy_.template wait<true>(spin)) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    // isEmty() isFull() size() is a snapshoot, may not be correct when high-concurrency
+    /// @brief Snapshot: `size() == 0`. Not a live value under concurrency.
     [[nodiscard]] auto isEmpty() const -> bool { return size() == 0; }
+
+    /// @brief Snapshot: `size() == N`. Not a live value under concurrency.
     [[nodiscard]] auto isFull() const -> bool { return size() == N; }
+
+    /// @brief Snapshot: `tail_ - head_`. Not a live value under concurrency
     [[nodiscard]] auto size() const -> intptr_t {
-        return (intptr_t)tail_.load(std::memory_order_relaxed) -
-               (intptr_t)head_.load(std::memory_order_relaxed);
-    }
-    // after close, the queue won't close immediately. it may continue a few time.
-    void close() {
-        is_close_.store(true, std::memory_order_release);
-        if constexpr (S == Strategy::Wait) {
-            strategy_.template notify<false>();
-            strategy_.template notify<true>();
-        }
-    }
-
-    auto try_push(T &&data) -> bool { return try_emplace(std::move(data)); }
-    auto try_push(const T &data) -> bool { return try_emplace(data); }
-    auto push(T &&data) -> bool {
-        size_t spin = 0;
-        while (!try_emplace(std::move(data))) {
-            if (strategy_.template wait<true>(spin)) {
-                return false;
-            }
-        }
-        return true;
-    }
-    auto push(const T &data) -> bool {
-        size_t spin = 0;
-        while (!try_emplace(data)) {
-            if (strategy_.template wait<true>(spin)) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    auto push_bulk(std::span<T> data) {
-        if (data.size() >= N) {
-            return false;
-        }
-        size_t spin = 0;
-        while (!try_push_bulk(data)) {
-            if (strategy_.template wait<true>(spin)) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    auto pop() -> std::optional<T> {
-        size_t spin = 0;
-        while (true) {
-            auto res = try_pop();
-            if (res) {
-                return res.value();
-            }
-
-            if (strategy_.template wait<false>(spin)) {
-                return std::nullopt;
-            }
-        }
-    }
-    auto pop_bulk(size_t len) -> std::vector<T> {
-        if (len >= N) {
-            return {};
-        }
-        size_t spin = 0;
-        while (true) {
-            auto res = try_pop_bulk(len);
-            if (!res.empty()) {
-                return res;
-            }
-
-            if (strategy_.template wait<false>(spin)) {
-                return {};
-            }
-        }
-    }
-    auto pop_till_empty() -> std::vector<T> {
-        size_t spin = 0;
-        while (true) {
-            auto res = try_pop_till_empty();
-            if (!res.empty()) {
-                return res;
-            }
-            if (strategy_.template wait<false>(spin)) {
-                return {};
-            }
-        }
+        return static_cast<intptr_t>(tail_.load(std::memory_order_relaxed)) -
+               static_cast<intptr_t>(head_.load(std::memory_order_relaxed));
     }
 
   private:
-    Cell *cells_{};
-    alignas(64) std::atomic_bool is_close_{false};
+    Cell* cells_{};
     alignas(64) std::atomic_size_t head_{0};
     alignas(64) std::atomic_size_t tail_{0};
-    alignas(64) std::atomic_size_t push_notifier_{0};
-    alignas(64) std::atomic_size_t pop_notifier_{0};
-    StrategyMethod<N, S> strategy_;
 };
 }; // namespace nlqueue
-#endif
-
-#if false
-// why this false version is not use, because the cross-core cached line will
-// make try to let push and pop operator synchronize, i means, if you are push,
-// then the pop mey be stop, this is even worse than a Mutexe Queue
-//
-// casuing such behavior is the following two line
-// @code
-// 		const size_t head = head_.load(std::memory_order_acquire);  // in try_emplace
-// 		const size_t tail = tail_.load(std::memory_order_acquire);  // in try_pop
-//
-// 	I do this is want to kown the queue is empty or full 
-template <typename... Args> auto nlqueue::Mpmc::try_emplace(Args &&...data) -> bool {
-    while (true) {
-        size_t tail = tail_.load(std::memory_order_relaxed);
-        const size_t head = head_.load(std::memory_order_acquire);
-        const size_t size = tail - head;
-        if (size >= N) {
-            return false;
-        }
-		// the following logic is same as the below implement ... 
-    }
-}
-
-auto nlqueue::Mpmc::try_pop() -> std::optional<T> {
-    while (true) {
-        size_t head = head_.load(std::memory_order_relaxed);
-        const size_t tail = tail_.load(std::memory_order_acquire);
-        const size_t size = tail - head;
-        if (size == 0) {
-            return std::nullopt;
-        }
-		// the following logic is same as the below implement ... 
-    }
-}
 #endif

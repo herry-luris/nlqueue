@@ -1,5 +1,3 @@
 build/
-res.txt
-log/
-perf.data
-compile_commands.json
+dev/
+.cache/

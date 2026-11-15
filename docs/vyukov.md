@@ -1,11 +1,12 @@
-# VyukovMpmc
+# VyukovMpmc / VyukovMpsc
 
-A bounded, multi-producer/multi-consumer queue based on Dmitry Vyukov's
-slot-counter design.
+Bounded, lock-free queues based on Dmitry Vyukov's slot-counter design.
+`VyukovMpmc` supports multiple consumers; `VyukovMpsc` shares the same
+cell layout but restricts the consumer side to exactly one thread.
 
 - Header: `vyukov.hpp`
 - Namespace: `nlqueue`
-- Class: `VyukovMpmc<T, N>`
+- Classes: `VyukovMpmc<T, N = 1024>`, `VyukovMpsc<T, N = 1024>`
 
 ---
 
@@ -17,10 +18,19 @@ slot-counter design.
 - [Usage Constraints](#usage-constraints)
 - [Performance Reference](#performance-reference)
 - [Test Environment](#test-environment)
+- [When not to use](#when-not-to-use)
 
 ---
 
 ## Architecture
+
+Both classes derive from `details::VyukovBase<T, N>`, which owns the
+`Cell[N]` array and provides the producer side (`try_emplace`,
+`try_push`, `try_push_bulk`), the snapshot APIs (`is_empty`, `is_full`,
+`size`), and the `static_assert` constraints. The consumer side
+(`try_pop`, `try_pop_bulk`, `try_pop_till_empty`) is implemented per
+class: `VyukovMpmc` uses a CAS on `head_`; `VyukovMpsc` uses a plain
+store.
 
 ### Data layout
 
@@ -69,9 +79,9 @@ position:
 | `< 0` | queue is empty |
 | `> 0` | another consumer has already claimed this cell |
 
-This scheme lets multiple producers and multiple consumers each claim a
-position via a single `compare_exchange_weak` on `tail_` or `head_`, then
-write or read the cell independently.
+This scheme lets multiple producers (and multiple consumers in `Mpmc`)
+each claim a position via a single `compare_exchange_weak` on `tail_` or
+`head_`, then write or read the cell independently.
 
 ### Producer (`try_emplace`), in order
 
@@ -91,14 +101,14 @@ write or read the cell independently.
 1. `pos = head_.load(relaxed)`.
 2. Loop:
    - `slot = cells_[pos & (N-1)].slot.load(acquire)`.
-   - If `slot - (pos+1) == 0`, try `head_.compare_exchange_weak(pos,
-     pos+1, relaxed)`:
-     - On success, move `*cell.data` into a local `T`, reset
-       `cell.data`, `cell.slot.store(pos + N, release)`, return the
-       element.
-     - On failure, `cpuRelax()`, retry.
+   - If `slot - (pos+1) == 0`, claim the position:
+     - **`VyukovMpmc`**: `head_.compare_exchange_weak(pos, pos+1, relaxed)`.
+     - **`VyukovMpsc`**: `head_.store(pos+1, relaxed)` (single consumer).
+   - On success, move `*cell.data` into a local `T`, reset
+     `cell.data`, `cell.slot.store(pos + N, release)`, return the
+     element.
    - If `slot - (pos+1) < 0`, return `std::nullopt` (queue empty).
-   - Otherwise, reload `pos = head_.load(relaxed)`.
+   - Otherwise (claim failed or lagging), `cpuRelax()` and reload `pos`.
 
 `cpuRelax()` is `_mm_pause()` on x86, `yield` on ARM, `std::this_thread::yield()`
 elsewhere.
@@ -106,16 +116,18 @@ elsewhere.
 ### Bulk APIs
 
 `try_push_bulk` and `try_pop_bulk` claim `len` consecutive positions with
-a single `compare_exchange_strong` on `tail_` / `head_`, then fill or
-drain the cells one by one. The generation counter is still advanced
-per-cell, so the two sides remain consistent.
+a single `compare_exchange_strong` on `tail_` / `head_` (or plain `store`
+in `Mpsc`), then fill or drain the cells one by one. The generation counter
+is still advanced per-cell, so the two sides remain consistent.
 
 `try_pop_till_empty` scans forward from the current head until it finds a
-cell that is not yet readable, then claims the whole prefix with one CAS.
+cell that is not yet readable, then claims the whole prefix.
 
 ---
 
 ## Quick Start
+
+### MPMC Example
 
 ```cpp
 #include "vyukov.hpp"
@@ -133,7 +145,23 @@ if (auto v = q.try_pop(); v.has_value()) {
 }
 ```
 
-Bulk:
+### MPSC Example
+
+```cpp
+nlqueue::VyukovMpsc<size_t, 4096> q{};
+
+// Any number of producer threads:
+while (!q.try_emplace(42)) {
+    // queue full; retry
+}
+
+// Exactly ONE consumer thread:
+if (auto v = q.try_pop(); v.has_value()) {
+    // *v == 42
+}
+```
+
+Bulk (applies to both):
 
 ```cpp
 std::vector<size_t> in{1, 2, 3, 4};
@@ -147,49 +175,47 @@ auto rest = q.try_pop_till_empty();        // drains what is visible
 
 ## API
 
-### `template <typename... Args> bool try_emplace(Args&&... args)`
+### Producer side (both classes, from `VyukovBase`)
 
-Constructs an element. Returns `false` if the queue is full.
+- `template <typename... Args> bool try_emplace(Args&&... args)`
+  Returns `false` if the queue is full.
+- `template <typename U> bool try_push(U&& data)`
+  Accepts both lvalues (copy) and rvalues (move).
+- `bool try_push_bulk(std::span<T> data)`
+  Claims `data.size()` consecutive positions and moves each element in.
+  Returns `false` if `data.size() == 0`, `data.size() >= N`, or if the
+  claim fails (queue full). All-or-nothing.
 
-If `T` is nothrow-constructible from `Args...`, the construction path is
-branch-free; otherwise the implementation wraps the construction in
-`try/catch` and, on exception, resets `cell.data` and advances `slot` to
-`pos + 1` before rethrowing.
+### Consumer side — `VyukovMpmc` (multi-consumer)
 
-### `bool try_push(T&& data)` / `bool try_push(const T& data)`
+- `std::optional<T> try_pop()`
+  Returns `std::nullopt` if the queue is empty.
+- `std::vector<T> try_pop_bulk(size_t len)`
+  Returns an empty vector if `len == 0`, `len >= N`, or if the claim
+  fails. Returned size may be `< len` due to empty slots.
+- `std::vector<T> try_pop_till_empty()`
+  Scans forward and claims every readable cell. Returns an empty vector
+  if nothing is readable.
 
-Convenience wrappers around `try_emplace`.
+### Consumer side — `VyukovMpsc` (single-consumer)
 
-### `std::optional<T> try_pop()`
+- `std::optional<T> try_pop()`
+- `std::vector<T> try_pop_bulk(size_t len)`
+- `std::vector<T> try_pop_till_empty()`
 
-Returns `std::nullopt` if the queue is empty.
+The behavior is identical to `VyukovMpmc`, but these methods must only
+be called from **one single consumer thread**.
 
-### `bool try_push_bulk(std::span<T> data)`
+### Snapshot APIs (both classes)
 
-Claims `data.size()` consecutive positions and moves each element in.
-Returns `false` if `data.size() == 0`, `data.size() >= N`, or if the
-claim fails (queue full).
+- `bool is_empty() const`
+  Returns `size() <= 0`.
+- `bool is_full() const`
+  Returns `size() >= N`.
+- `intptr_t size() const`
+  Returns `tail_.load(relaxed) - head_.load(relaxed)`.
 
-### `std::vector<T> try_pop_bulk(size_t len)`
-
-Claims up to `len` consecutive positions and moves the elements out.
-Returns an empty vector if `len == 0`, `len >= N`, or if the claim
-fails (queue empty).
-
-### `std::vector<T> try_pop_till_empty()`
-
-Scans forward from the current head and claims every cell that is already
-readable. Returns an empty vector if nothing is readable.
-
-### `bool isEmpty() / isFull()`
-
-Snapshot of `tail_ - head_` compared to `0` / `N`. **Not a live value**
-under concurrent access.
-
-### `intptr_t size()`
-
-`tail_.load(relaxed) - head_.load(relaxed)`. Snapshot; **not a live
-value** under concurrent access.
+**Not live values** under concurrent access. Stale immediately.
 
 ### Non-copyable, non-movable.
 
@@ -199,7 +225,7 @@ value** under concurrent access.
 
 ### Bounded
 
-`N` must be a power of two and non-zero (`static_assert` enforces this).
+`N` must be a power of two and `>= 2` (`static_assert` enforces this).
 
 ### `T` requirements
 
@@ -210,32 +236,35 @@ Both enforced by `static_assert`. The bulk paths write `cell.data =
 std::move(data[i])` and the single-pop path uses `T data =
 std::move(*cell.data)`; both must not throw.
 
+### Consumer model
+
+- `VyukovMpmc`: any number of producer and consumer threads.
+- `VyukovMpsc`: any number of producers, **exactly one** consumer.
+  Concurrent consumers break the `head_.store` single-writer assumption
+  and are undefined behavior.
+
 ### Snapshot semantics
 
-`isEmpty()` / `isFull()` / `size()` read `head_` and `tail_` directly and
-return a value that is immediately stale under concurrent access. Do not
-use them for correctness decisions.
+`is_empty()` / `is_full()` / `size()` read `head_` and `tail_` directly
+and return a value that is immediately stale under concurrent access. Do
+not use them for correctness decisions.
 
 ### Bulk exception safety
 
-`try_push_bulk` claims the positions first, then fills each cell. If a
-`T` constructor throws partway through, the remaining cells in the batch
-are never advanced, and the queue may be left inconsistent. The header
-comment states this explicitly:
-
-> the bulk condition may not work if there has exception throw in the push
-
-Use `try_push_bulk` only with `T` whose move constructor is `noexcept`
-(enforced) and whose move assignment is `noexcept` (also enforced). Under
-those constraints the exception path is unreachable.
+Since `T` is `static_assert`-constrained to nothrow move
+construct/assign, the fill paths cannot throw; the "claimed but not
+filled" state is unreachable. The constraint is checked at compile time,
+not at runtime.
 
 ### Lifetime
 
 - `cells_` is allocated with `new Cell[N]` in the constructor and freed
   with `delete[]` in the destructor.
-- The destructor does **not** drain remaining elements; any element still
-  in the queue at destruction time is simply dropped (its `T` destructor
-  is not run). Drain the queue before destroying it if `T` owns resources.
+- `Cell` holds `std::optional<T> data`. `delete[] cells_` runs
+  `~optional<T>` on every cell, so any element still engaged at
+  destruction time has its `~T` called. **No manual drain is required.**
+  If you want elements destroyed at a specific point instead of at queue
+  destruction, drain the queue yourself first.
 - Do not destroy while any producer or consumer is still running.
 
 ---
@@ -283,6 +312,9 @@ not as absolute latencies.
   higher aggregate latency.
 - The aggregate column is total wall-clock time divided by total elements
   produced across all producers. It is not the per-thread latency.
+- `VyukovMpsc` shares the same `Cell` layout, `cpuRelax`, and test
+  environment. It was validated with the same test suite using one
+  consumer thread and multiple producers.
 
 ---
 
@@ -306,7 +338,7 @@ Same machine as `pssl.md`:
 
 ---
 
-## When not to use VyukovMpmc
+## When not to use
 
 - **Single-producer, single-consumer.** `LamportQueue` is faster because
   it avoids the CAS on `head_`/`tail_`.
@@ -314,6 +346,5 @@ Same machine as `pssl.md`:
   unbounded structure for MPMC.
 - **`T` with a throwing move constructor or throwing move assignment.**
   Rejected by `static_assert`.
-- **`T` with non-trivial destruction that must be drained at shutdown.**
-  The destructor drops remaining elements without running `~T()`; drain
-  before destroying.
+- **`VyukovMpsc` with more than one consumer thread.** Undefined
+  behavior; use `VyukovMpmc`.

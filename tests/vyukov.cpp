@@ -16,15 +16,15 @@
 static void test_basic() {
     nlqueue::VyukovMpmc<size_t, 16> q{};
 
-    ASSERT(q.isEmpty());
-    ASSERT(!q.isFull());
+    ASSERT(q.is_empty());
+    ASSERT(!q.is_full());
     ASSERT(q.size() == 0);
     ASSERT(!q.try_pop().has_value());
 
     for (size_t i = 0; i < 16; ++i) {
         ASSERT(q.try_emplace(i));
     }
-    ASSERT(q.isFull());
+    ASSERT(q.is_full());
     ASSERT(q.size() == 16);
     ASSERT(!q.try_emplace(99));
 
@@ -33,7 +33,7 @@ static void test_basic() {
         ASSERT(v.has_value());
         ASSERT(*v == i);
     }
-    ASSERT(q.isEmpty());
+    ASSERT(q.is_empty());
     ASSERT(!q.try_pop().has_value());
 }
 
@@ -43,10 +43,10 @@ static void test_push_overloads() {
     nlqueue::VyukovMpmc<size_t, 8> q{};
 
     size_t a = 1;
-    ASSERT(q.try_push(std::move(a)));  // T&& overload
+    ASSERT(q.try_push(std::move(a))); // T&& overload
 
     size_t b = 2;
-    ASSERT(q.try_push(b));              // const T& overload
+    ASSERT(q.try_push(b)); // const T& overload
 
     auto v1 = q.try_pop();
     auto v2 = q.try_pop();
@@ -64,8 +64,9 @@ static void test_bulk() {
 
     auto out = q.try_pop_bulk(5);
     ASSERT(out.size() == 5);
-    for (size_t i = 0; i < 5; ++i) ASSERT(out[i] == i + 1);
-    ASSERT(q.isEmpty());
+    for (size_t i = 0; i < 5; ++i)
+        ASSERT(out[i] == i + 1);
+    ASSERT(q.is_empty());
 
     // Requesting more than available returns empty.
     ASSERT(q.try_pop_bulk(3).empty());
@@ -78,12 +79,14 @@ static void test_bulk() {
 // try_pop_till_empty.
 static void test_pop_till_empty() {
     nlqueue::VyukovMpmc<size_t, 16> q{};
-    for (size_t i = 0; i < 10; ++i) ASSERT(q.try_emplace(i));
+    for (size_t i = 0; i < 10; ++i)
+        ASSERT(q.try_emplace(i));
 
     auto out = q.try_pop_till_empty();
     ASSERT(out.size() == 10);
-    for (size_t i = 0; i < 10; ++i) ASSERT(out[i] == i);
-    ASSERT(q.isEmpty());
+    for (size_t i = 0; i < 10; ++i)
+        ASSERT(out[i] == i);
+    ASSERT(q.is_empty());
 }
 
 // SPSC concurrency (exercises the same hot path under single-producer load).
@@ -93,7 +96,8 @@ static void test_spsc_concurrent() {
 
     std::thread producer{[&] {
         for (size_t i = 0; i < N; ++i) {
-            while (!q.try_emplace(i)) {}
+            while (!q.try_emplace(i)) {
+            }
         }
     }};
 
@@ -116,8 +120,8 @@ static void test_spsc_concurrent() {
 static void test_mpmc_concurrent() {
     constexpr size_t NumProducers = 4;
     constexpr size_t NumConsumers = 4;
-    constexpr size_t PerProducer  = 50'000;
-    constexpr size_t Total        = NumProducers * PerProducer;
+    constexpr size_t PerProducer = 50'000;
+    constexpr size_t Total = NumProducers * PerProducer;
 
     nlqueue::VyukovMpmc<size_t, 1024> q{};
     std::atomic<size_t> consumed{0};
@@ -127,7 +131,8 @@ static void test_mpmc_concurrent() {
         producers.emplace_back([&, p] {
             for (size_t i = 0; i < PerProducer; ++i) {
                 const size_t v = p * PerProducer + i;
-                while (!q.try_emplace(v)) {}
+                while (!q.try_emplace(v)) {
+                }
             }
         });
     }
@@ -146,8 +151,10 @@ static void test_mpmc_concurrent() {
         });
     }
 
-    for (auto& t : producers) t.join();
-    for (auto& t : consumers) t.join();
+    for (auto& t : producers)
+        t.join();
+    for (auto& t : consumers)
+        t.join();
 
     // Merge per-consumer results and verify the full [0, Total) range
     // appears exactly once.

@@ -14,23 +14,16 @@ namespace nlqueue {
 /**
  * @brief Bounded SPSC ring buffer with cached-index optimization.
  *
- * Single-producer, single-consumer, lock-free, fixed capacity `N`.
- * Each side keeps a private cached copy of the peer's index, so in the
- * balanced steady state `head_` / `tail_` are rarely read across cores.
+ * Lock-free, fixed capacity `N`. Each side caches the peer's index, so in
+ * steady state `head_`/`tail_` are rarely read across cores.
  *
  * Constraints:
- *   - Strictly SPSC. One thread calls try_emplace / try_push_bulk, one
- *     different thread calls try_pop / try_pop_bulk / try_pop_till_empty.
- *   - `N` must be a power of two.
- *   - `T` must be nothrow move constructible (static_assert).
- *   - Bounded: full pushes return false; caller must retry or back off.
+ *   - Strictly SPSC: one producer, one consumer, no exceptions.
+ *   - `N` must be a power of two; `T` must be nothrow move constructible.
+ *   - Bounded: full pushes return false; caller retries or backs off.
  *
- * Element lifetime: raw storage via `::operator new`, elements placed with
- * `std::construct_at` and destroyed with `std::destroy_at`. `T` does not
- * need a default constructor.
- *
- * @tparam T Element type.
- * @tparam N Capacity, power of two, non-zero.
+ * Element lifetime: raw storage, `construct_at`/`destroy_at`. `T` need not
+ * be default constructible.
  */
 template <typename T, size_t N> class LamportQueue {
     static_assert(N != 0 && (N & (N - 1)) == 0, "the N must be pow of 2 and not be 0");
@@ -38,11 +31,11 @@ template <typename T, size_t N> class LamportQueue {
                   "SPSC requires nothrow move constructible T");
 
   public:
-    /// Allocates `N * sizeof(T)` raw storage. Does not construct any `T`.
+    /// @brief 	Allocates raw storage; no `T` constructed.
     LamportQueue() { datas_ = static_cast<T*>(::operator new(sizeof(T) * N)); }
 
-    /// Destroys remaining elements in `[head_, tail_)` (if `T` is not
-    /// trivially destructible), then releases the raw storage.
+    /// @brief 	Destroys remaining elements in `[head_, tail_)`, frees storage.
+    /// @note 	Call only after both threads have stopped.
     ~LamportQueue() {
         if constexpr (!std::is_trivially_destructible_v<T>) {
             const size_t h = head_.load(std::memory_order_relaxed);
@@ -58,15 +51,9 @@ template <typename T, size_t N> class LamportQueue {
     auto operator=(LamportQueue&&) -> LamportQueue& = delete;
     auto operator=(const LamportQueue&) -> LamportQueue& = delete;
 
-    /**
-     * @brief Construct an element in the ring from the producer thread.
-     *
-     * @return true on success; false if the queue is full (based on the
-     *         cached `head_`).
-     * @note Throws if `T`'s constructor throws. If that happens, neither
-     *       `local_tail_` nor `tail_` is advanced, so the queue stays
-     *       consistent.
-     */
+    /// @brief 	Construct an element (producer only).
+    /// @return true on success; false if full.
+    /// @note 	If `T`'s ctor throws, indices are unchanged; queue stays consistent.
     template <typename... Args> auto try_emplace(Args&&... args) -> bool {
         const size_t t = local_tail_;
         if (t - cache_head_ >= N) {
@@ -81,14 +68,8 @@ template <typename T, size_t N> class LamportQueue {
         return true;
     }
 
-    /**
-     * @brief Pop one element from the consumer thread.
-     *
-     * @return The element on success; `std::nullopt` if the queue is empty
-     *         (based on the cached `tail_`).
-     * @note The returned `optional` owns the element. Its destructor runs
-     *       on the consumer thread.
-     */
+    /// @brief 	Pop one element (consumer only).
+    /// @return The element; `nullopt` if empty.
     auto try_pop() -> std::optional<T> {
         const size_t h = local_head_;
         if (cache_tail_ - h == 0) {
@@ -104,16 +85,10 @@ template <typename T, size_t N> class LamportQueue {
         return std::move(data);
     }
 
-    /**
-     * @brief Construct `datas.size()` elements in one batch from the
-     *        producer thread.
-     *
-     * @return false if `datas.size() == 0`, `datas.size() > N`, or the
-     *         cached space check fails. In all failure cases nothing is
-     *         written.
-     * @note `tail_` is published once for the whole batch (one release
-     *       store instead of `datas.size()`).
-     */
+    /// @brief 	Move-push a batch (producer only).
+    /// @param 	datas Input elements; moved-from on success.
+    /// @return false if `datas.size() == 0 || > N`, or not enough space.
+    ///         On failure nothing is written.
     template <typename... Args> auto try_push_bulk(const std::span<T>& datas) -> bool {
         if (datas.size() == 0 || datas.size() > N) {
             return false;
@@ -133,14 +108,11 @@ template <typename T, size_t N> class LamportQueue {
         return true;
     }
 
-    /**
-     * @brief Pop up to `n` elements from the consumer thread.
-     *
-     * @return A freshly allocated `std::vector<T>`. Empty if `n == 0`,
-     *         `n > N`, or if fewer than `n` elements are visible through
-     *         the cached `tail_`. The vector allocation is part of the
-     *         API cost.
-     */
+    /// @brief 	Pop exactly `n` elements (consumer only).
+    /// @param 	n Requested count.
+    /// @return A vector of `n` elements; empty if `n == 0 || n > N`, or
+    ///         fewer than `n` elements are visible.
+    /// @note 	All-or-nothing.
     auto try_pop_bulk(size_t n) -> std::vector<T> {
         if (n == 0 || n > N) {
             return {};
@@ -163,13 +135,9 @@ template <typename T, size_t N> class LamportQueue {
         return datas;
     }
 
-    /**
-     * @brief Pop every element currently visible through the cached
-     *        `tail_`.
-     *
-     * @return A `std::vector<T>` of the drained elements, or an empty
-     *         vector if nothing is visible.
-     */
+    /// @brief 	Drain everything visible through cached `tail_`.
+    /// @return Drained elements; empty if nothing visible.
+    /// @note 	Non-blocking; stops at the producer's published boundary.
     auto try_pop_till_empty() -> std::vector<T> {
         const size_t h = local_head_;
         size_t left = cache_tail_ - h;
@@ -191,19 +159,16 @@ template <typename T, size_t N> class LamportQueue {
         return datas;
     }
 
-    /// Snapshot: `tail_ == head_`. Reads both shared indices directly.
-    [[nodiscard]] auto is_empty() const noexcept -> bool {
-        return tail_.load(std::memory_order_acquire) == head_.load(std::memory_order_acquire);
-    }
+    /// @brief 	Snapshot. Stale immediately under concurrency.
+    [[nodiscard]] auto is_empty() const noexcept -> bool { return size() <= 0; }
 
-    /// Snapshot: `tail_ - head_ >= N`. Reads both shared indices directly.
-    [[nodiscard]] auto is_full() const noexcept -> bool {
-        return tail_.load(std::memory_order_acquire) - head_.load(std::memory_order_acquire) >= N;
-    }
+    /// @brief 	Snapshot. Stale immediately under concurrency.
+    [[nodiscard]] auto is_full() const noexcept -> bool { return size() >= N; }
 
-    /// Snapshot: `tail_ - head_`. Reads both shared indices directly.
-    [[nodiscard]] auto size() const noexcept -> size_t {
-        return tail_.load(std::memory_order_acquire) - head_.load(std::memory_order_acquire);
+    /// @brief 	Snapshot; may be negative transiently. Stale immediately.
+    [[nodiscard]] auto size() const noexcept -> intptr_t {
+        return static_cast<intptr_t>(tail_.load(std::memory_order_acquire)) -
+               static_cast<intptr_t>(head_.load(std::memory_order_acquire));
     }
 
   private:

@@ -1,13 +1,13 @@
 # nlqueue
 
-An exploratory header-only lock-free queue library with three SPSC/MPMC
-implementations built around different design trade-offs.
+An exploratory header-only lock-free queue library with four
+SPSC/MPSC/MPMC implementations built around different design trade-offs.
 
 `nlqueue` is not a production-ready general-purpose container library. It
 is a set of readable, C++20 reference implementations with clearly stated
 performance boundaries, built to answer one question: **under different
-constraints (bounded/unbounded, SPSC/MPMC, trivial/non-trivial T), which
-queue structure is fastest, and why?**
+constraints (bounded/unbounded, SPSC/MPSC/MPMC, trivial/non-trivial T),
+which queue structure is fastest, and why?**
 
 ---
 
@@ -32,13 +32,15 @@ queue structure is fastest, and why?**
 
 ### Is
 
-- **Reference implementations** of three lock-free queues, each with its
+- **Reference implementations** of four lock-free queues, each with its
   own README:
   - `PooledSentinelSpscList` — unbounded SPSC linked list with
     steady-state zero node allocation
   - `LamportQueue` — bounded SPSC ring buffer with cached-index
     optimization
   - `VyukovMpmc` — bounded MPMC queue with slot-generation counters
+  - `VyukovMpsc` — bounded MPSC queue sharing `VyukovMpmc`'s cell
+    layout, single-consumer only
 - **Systematically benchmarked** per-element latency, with raw data
   committed in `res.log`.
 - **Explicit about trade-offs, limitations, and performance cliffs.**
@@ -54,9 +56,8 @@ queue structure is fastest, and why?**
   maintenance commitment, not validated across multiple compilers and
   standard libraries.
 - **Not a universal MPMC solution.** `VyukovMpmc` is a bounded MPMC
-  queue, but `isEmpty()` / `size()` are snapshots that become stale
-  immediately under concurrency, and `try_push_bulk` has a known
-  limitation on the exception path.
+  queue, but `is_empty()` / `is_full()` / `size()` are snapshots that
+  become stale immediately under concurrency.
 - **Not a low-latency magic bullet.** Benchmarks come from a specific
   machine and compiler, and **CPU affinity is not pinned** in the
   reported numbers. Absolute latency will differ elsewhere; even
@@ -122,9 +123,10 @@ producer.join();
 
 | Queue | Concurrency | Capacity | `T` requirements | Steady-state allocation | Typical use |
 |---|---|---|---|---|---|
-| `PooledSentinelSpscList<T, Cap>` | SPSC | Unbounded | Any (ctor/dtor may throw) | Zero Node allocation | Unpredictable load, small `T`, consumer owns payload |
+| `PooledSentinelSpscList<T, Cap>` | SPSC | Unbounded | `nothrow_move_constructible && nothrow_move_assignable` | Zero Node allocation | Unpredictable load, small `T`, consumer owns payload |
 | `LamportQueue<T, N>` | SPSC | Bounded `N` | `nothrow_move_constructible` | None (pre-allocated) | Hard real-time, small `T`, known capacity |
-| `VyukovMpmc<T, N>` | MPMC | Bounded `N` | `nothrow_move_constructible && nothrow_move_assignable` | None (pre-allocated) | Multi-producer / multi-consumer, small `T` |
+| `VyukovMpmc<T, N = 1024>` | MPMC | Bounded `N` | `nothrow_move_constructible && nothrow_move_assignable` | None (pre-allocated) | Multi-producer / multi-consumer, small `T` |
+| `VyukovMpsc<T, N = 1024>` | MPSC | Bounded `N` | `nothrow_move_constructible && nothrow_move_assignable` | None (pre-allocated) | Multi-producer / single-consumer, small `T` |
 
 **Adding a queue?** Add a row here, and create a matching README under
 `docs/`.
@@ -138,7 +140,8 @@ producer.join();
 - **Single producer, single consumer:**
   - Known capacity, lowest latency → `LamportQueue`
   - Unknown capacity, steady-state zero allocation → `PooledSentinelSpscList`
-- **Multiple producers or consumers:** `VyukovMpmc` (only option)
+- **Multiple producers, single consumer:** `VyukovMpsc`
+- **Multiple producers and multiple consumers:** `VyukovMpmc`
 
 ### By `T`
 
@@ -146,14 +149,14 @@ producer.join();
 |---|---|
 | `size_t`, pointers, small PODs | Any; `LamportQueue` is fastest |
 | `std::string` (SSO, ≤15 chars) | Any; `VyukovMpmc` fastest in our benchmark |
-| `std::string` (heap, >15 chars) | `VyukovMpmc` or PSSL; `LamportQueue` is slowest |
+| `std::string` (heap, >15 chars) | `VyukovMpmc` / `VyukovMpsc` or PSSL; `LamportQueue` is slowest |
 | Large `T` (>120 bytes) | Avoid linked-list queues; use a bounded ring buffer or pass a pointer |
 | `T` with heap allocation | Follow the same-thread allocate/free rule; or pass `unique_ptr` / `string_view` |
 
 ### By latency requirement
 
 - **Strictest:** `LamportQueue` (`size_t`, ~2.77 ns/element)
-- **Strict:** `VyukovMpmc` SPSC (~15.6 ns/element)
+- **Strict:** `VyukovMpmc` / `VyukovMpsc` SPSC (~15.6 ns/element)
 - **Moderate:** `PooledSentinelSpscList` (~27 ns/element)
 
 See [Performance Data](#performance-data). **Numbers are not CPU-pinned**;
@@ -192,7 +195,8 @@ Coverage:
 - `tests/lamport.cpp` — LamportQueue single-element, wrap-around, bulk,
   `try_pop_till_empty`, SPSC concurrency
 - `tests/vyukov.cpp` — VyukovMpmc single-element, `try_push` overloads,
-  bulk, `try_pop_till_empty`, snapshot APIs, SPSC and MPMC concurrency
+  bulk, `try_pop_till_empty`, snapshot APIs, SPSC and MPMC concurrency;
+  VyukovMpsc single-element, bulk, `try_pop_till_empty`, MPSC concurrency
 
 ### Benchmarks
 
@@ -306,14 +310,16 @@ this library.
 
 In rough order of severity:
 
-1. **`VyukovMpmc::try_push_bulk` may desync on exception.** It claims
-   positions first, then fills cells. If a `T` constructor throws
-   mid-batch, the remaining cells' `slot` is not advanced. `static_assert`
-   enforces `T` nothrow move constructible/assignable, ruling this out
-   at compile time. If `T`'s constructor can throw, don't use
-   `try_push_bulk`.
-2. **`LamportQueue` and `VyukovMpmc` require nothrow-movable `T`.**
-   Enforced by `static_assert`; not a suggestion.
+1. **`VyukovMpmc::try_push_bulk` / `VyukovMpsc::try_push_bulk` have no
+   live exception path.** Both claim positions first, then fill cells via
+   `cell.data = std::move(data[i])` (move assignment) or, when the cell
+   is disengaged, move construction. `static_assert` enforces
+   `nothrow_move_constructible && nothrow_move_assignable` on `T`, so the
+   exception path is unreachable. This is a compile-time constraint, not
+   a runtime caveat.
+2. **`LamportQueue`, `VyukovMpmc`, `VyukovMpsc`, and
+   `PooledSentinelSpscList` all require nothrow-movable `T`.** Enforced
+   by `static_assert`; not a suggestion.
 3. **`PooledSentinelSpscList` does not solve cross-thread `free`.** For
    `T` owning heap memory (`std::string`, `std::vector`, ...), if the
    producer and consumer do not allocate/free on the same thread, glibc's
@@ -327,17 +333,22 @@ In rough order of severity:
    larger than 64 bytes.** For `T` > ~120 bytes, this is a performance
    cliff, not a correctness bug.
 6. **Snapshot APIs:** `LamportQueue::is_empty/is_full/size` and
-   `VyukovMpmc::isEmpty/isFull/size` read shared atomics directly and
-   become stale under concurrency. Do not use them for correctness
-   decisions.
-7. **`VyukovMpmc::try_pop_bulk` and `LamportQueue::try_pop_bulk` return
-   a fresh `std::vector` on every call.** Each call does one allocation.
-8. **`VyukovMpmc`'s destructor destroys any remaining elements** via
-   `delete[] cells_`, which runs `~optional<T>` → `~T`. **No manual
-   drain is required.** If you want elements destroyed at a specific
-   point instead of at queue destruction, drain the queue yourself first.
-9. **No ABI/API stability guarantee.** This is an experimental library.
-10. **No complete exception-safety guarantee.** Except for PSSL's
+   `VyukovMpmc` / `VyukovMpsc`'s `is_empty/is_full/size` read shared
+   atomics directly and become stale under concurrency. Do not use them
+   for correctness decisions.
+7. **`VyukovMpmc::try_pop_bulk`, `VyukovMpsc::try_pop_bulk`, and
+   `LamportQueue::try_pop_bulk` return a fresh `std::vector` on every
+   call.** Each call does one allocation.
+8. **`VyukovMpmc` / `VyukovMpsc`'s destructor destroys remaining
+   elements** via `delete[] cells_`, which runs `~optional<T>` → `~T`.
+   **No manual drain is required.** If you want elements destroyed at a
+   specific point instead of at queue destruction, drain the queue
+   yourself first.
+9. **`VyukovMpsc` requires exactly one consumer thread.** More than one
+   consumer breaks the single-writer `head_` assumption and is undefined
+   behavior. Use `VyukovMpmc` if you need multiple consumers.
+10. **No ABI/API stability guarantee.** This is an experimental library.
+11. **No complete exception-safety guarantee.** Except for PSSL's
     `emplace`, exception-path behavior is undefined or limited.
 
 ---
@@ -350,7 +361,7 @@ nlqueue/
 ├── include/
 │   ├── pssl.hpp            # PooledSentinelSpscList
 │   ├── lamport.hpp         # LamportQueue
-│   └── vyukov.hpp          # VyukovMpmc
+│   └── vyukov.hpp          # VyukovMpmc + VyukovMpsc
 ├── tests/
 │   ├── test_help.hpp
 │   ├── pssl.cpp
@@ -364,7 +375,7 @@ nlqueue/
 ├── docs/
 │   ├── pssl.md             # PSSL usage doc
 │   ├── lamport.md          # LamportQueue usage doc
-│   └── vyukov.md           # VyukovMpmc usage doc
+│   └── vyukov.md           # VyukovMpmc / VyukovMpsc usage doc
 ├── res.log                 # Benchmark output
 └── README.md               # This file
 ```
@@ -388,7 +399,7 @@ nlqueue/
 |---|---|
 | `PooledSentinelSpscList` | [`docs/pssl.md`](docs/pssl.md) |
 | `LamportQueue` | [`docs/lamport.md`](docs/lamport.md) |
-| `VyukovMpmc` | [`docs/vyukov.md`](docs/vyukov.md) |
+| `VyukovMpmc` / `VyukovMpsc` | [`docs/vyukov.md`](docs/vyukov.md) |
 
 **Usage doc:** architecture, data flow, API, constraints, choosing `T`,
 performance reference, test environment, when not to use.
@@ -416,8 +427,9 @@ performance reference, test environment, when not to use.
 - **Lamport queue**: Leslie Lamport, *Specifying Concurrent Program
   Modules*, 1983. Source of `LamportQueue`'s single-writer `head`/`tail`
   model and cached-index trick.
-- **Vyukov MPMC**: Dmitry Vyukov's slot-generation design. Direct source
-  of `VyukovMpmc`.
+- **Vyukov MPMC / MPSC**: Dmitry Vyukov's slot-generation design. Direct
+  source of `VyukovMpmc` (multi-consumer) and `VyukovMpsc` (single-consumer
+  variant sharing the same cell layout).
 - **glibc malloc**: per-thread arena and tcache. See the glibc manual for
   the allocator model behind cross-thread `free` costs.
 - **Cache organization**: cache line, set-associativity, and TLB are

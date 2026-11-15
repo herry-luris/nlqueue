@@ -1,5 +1,6 @@
 #pragma once
 
+#include <type_traits>
 #include <utility>
 #include <optional>
 #include <atomic>
@@ -9,34 +10,28 @@ namespace nlqueue {
  * @brief Pooled Sentinel SPSC List (PSSL).
  *
  * Unbounded, lock-free SPSC linked-list queue with steady-state zero Node
- * allocation. Nodes recycle through a role-reversed bounded SPSC ring buffer.
+ * allocation. Nodes recycle through a role-reversed bounded SPSC ring.
  *
  * Constraints:
- *   - Strictly SPSC. One thread calls emplace(), one different thread calls
- *     try_pop(). Not safe for multiple producers or consumers.
- *   - Unbounded in-flight size. `Capacity` bounds only the idle-node pool,
- *     not the queue length. Backpressure is the caller's responsibility.
- *   - Destroy only after both producer and consumer have stopped.
- *   - Sweet spot: small trivial `T` (integers, pointers, small PODs).
- *
- * Non-trivial `T` (`std::string`, `std::vector`, ...): the queue recycles
- * only `Node`, not `T`'s internal buffers. Allocate and free `T` on the
- * SAME thread, otherwise glibc cross-thread free can make it an order of
- * magnitude slower. See `docs/pssl.md` for details.
- *
- * @tparam T         Element type. Small trivial types preferred.
- * @tparam Capacity  Idle-node pool size, power of two. Not a queue length
- *                   limit.
+ *   - Strictly SPSC: one producer, one consumer, no exceptions.
+ *   - Unbounded in-flight size; `Capacity` bounds only the idle pool.
+ *   - Destroy only after both threads have stopped.
+ *   - Best for small trivial `T`; non-trivial `T` must allocate/free on
+ *     the same thread (glibc cross-thread free is slow).
  */
 template <typename T, size_t Capacity = 1024> class PooledSentinelSpscList {
     static_assert((Capacity & (Capacity - 1)) == 0, "Capacity must be pow of two");
+    static_assert(std::is_nothrow_move_assignable_v<T> && std::is_nothrow_move_constructible_v<T>);
     struct Node {
         std::atomic<Node*> next{nullptr};
         alignas(T) std::byte data[sizeof(T)];
     };
 
+    /// @brief 	Role-reversed SPSC ring: consumer returns Nodes, producer takes.
     class NodeBuffers {
       public:
+        /// @brief 	Return a Node to the pool (consumer side).
+        /// @return false if pool full; caller must delete the Node.
         bool try_push(Node* node) noexcept {
             if (cur_tail - cache_head >= Capacity) {
                 cache_head = head_.load(std::memory_order_acquire);
@@ -49,6 +44,8 @@ template <typename T, size_t Capacity = 1024> class PooledSentinelSpscList {
             tail_.store(cur_tail, std::memory_order_release);
             return true;
         }
+        /// @brief 	Take a Node from the pool (producer side).
+        /// @return Node, or nullptr if empty. `next` is not reset here.
         Node* try_pop() noexcept {
             if (cur_head == cache_tail) {
                 cache_tail = tail_.load(std::memory_order_acquire);
@@ -62,6 +59,7 @@ template <typename T, size_t Capacity = 1024> class PooledSentinelSpscList {
             head_.store(cur_head, std::memory_order_release);
             return res;
         }
+        /// @brief 	Delete Nodes left in the pool. Call after both threads stop.
         ~NodeBuffers() {
             size_t head = head_.load(std::memory_order_acquire);
             size_t tail = tail_.load(std::memory_order_acquire);
@@ -85,15 +83,17 @@ template <typename T, size_t Capacity = 1024> class PooledSentinelSpscList {
     };
 
   public:
-    /// Allocates the initial sentinel Node; head_ == tail_ == sentinel.
+    /// @brief 	Allocates the sentinel; `head_ == tail_ == sentinel`.
+    /// @note 	Sentinel's `data` is intentionally left unconstructed.
     explicit PooledSentinelSpscList() {
         Node* sentinel = new Node{};
         head_ = sentinel;
         tail_ = sentinel;
     }
 
-    /// Destroys remaining T's, frees remaining Nodes, frees the sentinel,
-    /// and frees any Nodes left in the pool.
+    /// @brief 	Destroys remaining `T`s, all Nodes, and the sentinel.
+    /// @note 	Invariant: `tail_->data` is never constructed; the loop stops
+    ///       	at `head_ == tail_` and skips its `data` on purpose.
     ~PooledSentinelSpscList() {
         Node* node = head_->next.load(std::memory_order_acquire);
         while (node) {
@@ -109,16 +109,10 @@ template <typename T, size_t Capacity = 1024> class PooledSentinelSpscList {
     PooledSentinelSpscList& operator=(const PooledSentinelSpscList&) = delete;
     PooledSentinelSpscList& operator=(PooledSentinelSpscList&&) = delete;
 
-    /**
-     * @brief Construct a T in place from the producer thread.
-     *
-     * Throws if T's constructor throws or `new Node` throws std::bad_alloc.
-     * On exception the queue stays consistent: the reserved Node is
-     * recycled or deleted, and `tail_` is not advanced.
-     *
-     * Not a "try_" API: the queue is unbounded, so the only failure mode
-     * is an exception.
-     */
+    /// @brief 	Construct a `T` in place (producer only).
+    /// @note 	Not a "try_" API: unbounded, so only failure is an exception.
+    /// @note 	On exception the reserved Node is recycled/deleted and `tail_`
+    ///       	is not advanced.
     template <typename... Args> void emplace(Args&&... args) {
         Node* node = buffer_.try_pop();
         if (!node) {
@@ -139,14 +133,9 @@ template <typename T, size_t Capacity = 1024> class PooledSentinelSpscList {
         tail_ = node;
     }
 
-    /**
-     * @brief Pop the front element from the consumer thread.
-     *
-     * @return The element on success; `std::nullopt` if the queue is empty.
-     * @note The returned optional owns the element; its destructor runs on
-     *       the consumer thread. For non-trivial T, that is where T's
-     *       internal buffers (if any) are freed.
-     */
+    /// @brief 	Pop front element (consumer only).
+    /// @return The element; `nullopt` if empty.
+    /// @note 	Returned optional owns the element; `~T` runs on consumer.
     std::optional<T> try_pop() noexcept {
         Node* next = head_->next.load(std::memory_order_acquire);
         if (next == nullptr) {

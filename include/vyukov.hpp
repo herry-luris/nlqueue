@@ -395,8 +395,8 @@ template <typename T, size_t N = 1024> class VyukovMpsc : public details::Vyukov
     auto generate_vec_with_range(size_t count, size_t beg, size_t end) -> std::vector<T> {
         std::vector<T> vec{};
         vec.reserve(count);
+        this->head_.store(end, std::memory_order_relaxed);
         for (size_t i = beg; i < end; ++i) {
-            this->head_.store(i + 1, std::memory_order_relaxed);
             auto& cell = this->cells_[i & (N - 1)];
             if (cell.data) {
                 vec.emplace_back(std::move(*cell.data));

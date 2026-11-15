@@ -1,57 +1,83 @@
 
-=== pssl<size_t> ===
-  producer: 27.0615 ns/element  (270.615 ms total, 10000000 elements)
-  consumer: 27.0683 ns/element  (270.683 ms total, 10000000 elements)
-
-=== pssl<std::string(8)> ===
-  producer: 35.4251 ns/element  (35.4251 ms total, 1000000 elements)
-  consumer: 36.2316 ns/element  (36.2316 ms total, 1000000 elements)
-
-=== pssl<std::string(45)> ===
-  producer: 38.6492 ns/element  (38.6492 ms total, 1000000 elements)
-  consumer: 47.0185 ns/element  (47.0185 ms total, 1000000 elements)
-  (pin producer/consumer to distinct physical cores with taskset for meaningful numbers)
-
 === lamport<size_t, 4096> ===
-  producer: 2.7747 ns/element  (27.747 ms total, 10000000 elements)
-  consumer: 2.77868 ns/element  (27.7868 ms total, 10000000 elements)
+  producer: 2.74924 ns/element  (27.4924 ms total, 10000000 elements)
+  consumer: 2.78399 ns/element  (27.8399 ms total, 10000000 elements)
 
 === lamport<std::string(8), 4096> ===
-  producer: 30.2903 ns/element  (30.2903 ms total, 1000000 elements)
-  consumer: 30.3268 ns/element  (30.3268 ms total, 1000000 elements)
+  producer: 28.2428 ns/element  (28.2428 ms total, 1000000 elements)
+  consumer: 28.3952 ns/element  (28.3952 ms total, 1000000 elements)
 
 === lamport<std::string(45), 4096> ===
-  producer: 85.5599 ns/element  (85.5599 ms total, 1000000 elements)
-  consumer: 85.6464 ns/element  (85.6464 ms total, 1000000 elements)
+  producer: 88.3655 ns/element  (88.3655 ms total, 1000000 elements)
+  consumer: 88.6498 ns/element  (88.6498 ms total, 1000000 elements)
 
 === lamport<size_t, 4096> bulk (batch = 32) ===
-  producer: 1.83779 ns/element  (18.3779 ms total, 10000000 elements)
-  consumer: 1.8409 ns/element  (18.409 ms total, 10000000 elements)
+  producer: 2.30573 ns/element  (23.0573 ms total, 10000000 elements)
+  consumer: 2.31901 ns/element  (23.1901 ms total, 10000000 elements)
   (pin producer/consumer to distinct physical cores with taskset for meaningful numbers)
 
-=== vyukov<size_t, 4096> SPSC ===
-  producer: 15.5571 ns/element  (155.571 ms total, 10000000 elements)
-  consumer: 15.5636 ns/element  (155.636 ms total, 10000000 elements)
+=== pssl<size_t> ===
+  producer: 15.2925 ns/element  (152.925 ms total, 10000000 elements)
+  consumer: 15.3345 ns/element  (153.345 ms total, 10000000 elements)
 
-=== vyukov<std::string(8), 4096> SPSC ===
-  producer: 20.1872 ns/element  (20.1872 ms total, 1000000 elements)
-  consumer: 20.2496 ns/element  (20.2496 ms total, 1000000 elements)
+=== pssl<std::string(8)> ===
+  producer: 31.2425 ns/element  (31.2425 ms total, 1000000 elements)
+  consumer: 32.5528 ns/element  (32.5528 ms total, 1000000 elements)
 
-=== vyukov<std::string(45), 4096> SPSC ===
-  producer: 34.7551 ns/element  (34.7551 ms total, 1000000 elements)
-  consumer: 34.8416 ns/element  (34.8416 ms total, 1000000 elements)
+=== pssl<std::string(45)> ===
+  producer: 49.6602 ns/element  (49.6602 ms total, 1000000 elements)
+  consumer: 77.4496 ns/element  (77.4496 ms total, 1000000 elements)
+  (pin producer/consumer to distinct physical cores with taskset for meaningful numbers)
 
-=== vyukov<size_t, 4096> bulk SPSC (batch = 8) ===
-  producer: 8.07909 ns/element  (80.7909 ms total, 10000000 elements)
-  consumer: 8.08388 ns/element  (80.8388 ms total, 10000000 elements)
+=== vyukov mpmc<size_t, 4096> SPSC ===
+  producer: 11.2279 ns/element  (112.279 ms total, 10000000 elements)
+  consumer: 11.2676 ns/element  (112.676 ms total, 10000000 elements)
 
-=== vyukov<size_t, 4096> bulk SPSC (batch = 32) ===
-  producer: 6.00984 ns/element  (60.0984 ms total, 10000000 elements)
-  consumer: 6.01257 ns/element  (60.1257 ms total, 10000000 elements)
+=== vyukov mpmc<std::string(8), 4096> SPSC ===
+  producer: 40.0222 ns/element  (40.0222 ms total, 1000000 elements)
+  consumer: 40.1445 ns/element  (40.1445 ms total, 1000000 elements)
 
-=== vyukov<size_t, 4096> MPMC 2P+2C ===
-  aggregate: 82.3455 ns/element  (164.691 ms total, 2000000 elements)
+=== vyukov mpmc<std::string(45), 4096> SPSC ===
+  producer: 53.7527 ns/element  (53.7527 ms total, 1000000 elements)
+  consumer: 54.0476 ns/element  (54.0476 ms total, 1000000 elements)
 
-=== vyukov<size_t, 4096> MPMC 4P+4C ===
-  aggregate: 118.759 ns/element  (475.037 ms total, 4000000 elements)
+=== vyukov mpmc<size_t, 4096> bulk SPSC (batch = 8) ===
+  producer: 9.48589 ns/element  (94.8589 ms total, 10000000 elements)
+  consumer: 9.49933 ns/element  (94.9933 ms total, 10000000 elements)
+
+=== vyukov mpmc<size_t, 4096> bulk SPSC (batch = 32) ===
+  producer: 6.77497 ns/element  (67.7497 ms total, 10000000 elements)
+  consumer: 6.78199 ns/element  (67.8199 ms total, 10000000 elements)
+
+=== vyukov mpmc<size_t, 4096> 2P+2C ===
+  aggregate: 69.3517 ns/element  (138.703 ms total, 2000000 elements)
+
+=== vyukov mpmc<size_t, 4096> 4P+4C ===
+  aggregate: 73.6568 ns/element  (294.627 ms total, 4000000 elements)
+
+=== vyukov mpsc<size_t, 4096> SPSC ===
+  producer: 17.2799 ns/element  (172.799 ms total, 10000000 elements)
+  consumer: 17.2852 ns/element  (172.851 ms total, 10000000 elements)
+
+=== vyukov mpsc<std::string(8), 4096> SPSC ===
+  producer: 23.2709 ns/element  (23.2709 ms total, 1000000 elements)
+  consumer: 23.3876 ns/element  (23.3876 ms total, 1000000 elements)
+
+=== vyukov mpsc<std::string(45), 4096> SPSC ===
+  producer: 42.9491 ns/element  (42.9491 ms total, 1000000 elements)
+  consumer: 43.2713 ns/element  (43.2713 ms total, 1000000 elements)
+
+=== vyukov mpsc<size_t, 4096> bulk SPSC (batch = 8) ===
+  producer: 12.8016 ns/element  (128.016 ms total, 10000000 elements)
+  consumer: 12.8194 ns/element  (128.194 ms total, 10000000 elements)
+
+=== vyukov mpsc<size_t, 4096> bulk SPSC (batch = 32) ===
+  producer: 9.6177 ns/element  (96.177 ms total, 10000000 elements)
+  consumer: 9.62481 ns/element  (96.2481 ms total, 10000000 elements)
+
+=== vyukov mpsc<size_t, 4096> 2P+1C ===
+  aggregate: 25.5214 ns/element  (51.0427 ms total, 2000000 elements)
+
+=== vyukov mpsc<size_t, 4096> 4P+1C ===
+  aggregate: 25.8948 ns/element  (103.579 ms total, 4000000 elements)
   (pin producer/consumer to distinct physical cores with taskset for meaningful numbers)

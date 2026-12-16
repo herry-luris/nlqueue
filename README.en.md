@@ -27,7 +27,7 @@ An experimental C++20 header-only lock-free queue collection with four SPSC / MP
 git clone git@github.com:herry-luris/nlqueue
 cd nlqueue
 
-cmake -B build -G Ninja -DCMAKE_ENABLE_TYPE=Release
+cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 
 ctest --test-dir build --output-on-failure
@@ -91,7 +91,7 @@ producer.join();
 
 ```bash
 cmake -B build -G Ninja \
-    -DCMAKE_ENABLE_TYPE=Release \
+    -DCMAKE_BUILD_TYPE=Release \
     -DNLQUEUE_ENABLE_TESTS=ON \
     -DNLQUEUE_ENABLE_BENCHMARKS=ON \
     -DNLQUEUE_ENABLE_ASAN=OFF
